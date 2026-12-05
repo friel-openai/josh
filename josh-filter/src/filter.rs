@@ -246,6 +246,12 @@ impl Filter {
         self.with_meta("gpgsig", "remove")
     }
 
+    /// Per-revision hook policy: drop linear revisions, but retain merges
+    /// with the first filtered parent's tree. Only metadata rewrites survive.
+    pub fn inactive_revision(self) -> Filter {
+        self.with_meta("inactive-revision", "inherit-first-parent")
+    }
+
     /// Chain a squash filter
     pub fn squash(self, ids: Option<&[(git2::Oid, Filter)]>) -> Filter {
         self.chain(if let Some(ids) = ids {

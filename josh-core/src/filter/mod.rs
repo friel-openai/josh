@@ -2158,6 +2158,55 @@ fn per_rev_filter(
     commit_filter: Filter,
     parent_filters: Vec<(git2::Commit, Filter)>,
 ) -> anyhow::Result<Option<git2::Oid>> {
+    if commit_filter.get_meta("inactive-revision").as_deref() == Some("inherit-first-parent") {
+        let Some(parents) = commit
+            .parent_ids()
+            .map(|parent| transaction.get(filter, parent))
+            .collect::<anyhow::Result<Option<Vec<_>>>>()?
+        else {
+            return Ok(None);
+        };
+        if parents.len() < 2 || parents.iter().all(|id| id.is_zero()) {
+            return Ok(Some(history::drop_commit(
+                commit,
+                parents,
+                transaction,
+                filter,
+            )?));
+        }
+        // Never substitute a side branch's contents for an elided first parent.
+        if parents[0].is_zero() {
+            return Err(anyhow!(
+                "inactive merge {} has no filtered first parent",
+                commit.id()
+            ));
+        }
+        let repo = transaction.repo();
+        let inherited = repo.find_commit(parents[0])?.tree()?;
+        let mut distinct = Vec::new();
+        for id in parents {
+            if !id.is_zero() && !distinct.contains(&id) {
+                distinct.push(id);
+            }
+        }
+        // Bypass trivial-merge pruning, even when parents collapse to one OID.
+        let rewritten = apply(
+            transaction,
+            commit_filter.peel(),
+            Rewrite::from_commit(commit)?,
+        )?
+        .with_tree(inherited);
+        let oid = history::rewrite_commit(
+            repo,
+            commit,
+            &distinct,
+            rewritten,
+            history::GpgsigMode::Remove,
+        )?;
+        transaction.insert(filter, commit.id(), oid, true)?;
+        return Ok(Some(oid));
+    }
+
     // Propagate any meta-options from the outer filter (e.g. :~(gpgsig="norm-lf")[:rev(...)])
     // into the per-commit filter so they are applied during commit rewriting.
     let meta = filter.into_meta();
@@ -3148,4 +3197,47 @@ mod tests {
             .unwrap();
         assert_eq!(out_linear.parent_count(), 1);
     }
+}
+
+#[test]
+fn inactive_revisions_preserve_merge_topology_without_importing_changes() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    git2::Repository::init_bare(dir.path())?;
+    cache::sled_load(dir.path())?;
+    let tx =
+        cache::TransactionContext::new(dir.path(), cache::CacheStack::default().into()).open()?;
+    let repo = tx.repo();
+    let sig = git2::Signature::now("Test", "test@example.org")?;
+    let make = |name: &str, parents: &[&git2::Commit]| -> anyhow::Result<git2::Oid> {
+        let mut builder = repo.treebuilder(None)?;
+        builder.insert(name, repo.blob(name.as_bytes())?, 0o100644)?;
+        let tree = repo.find_tree(builder.write()?)?;
+        Ok(repo.commit(None, &sig, &sig, name, &tree, parents)?)
+    };
+    let a = repo.find_commit(make("a", &[])?)?;
+    let b = repo.find_commit(make("b", &[])?)?;
+    let c = repo.find_commit(make("c", &[&a])?)?;
+    let outer = Filter::new().file("test").with_meta("history", "no-splice");
+    for parent in [&a, &b, &c] {
+        tx.insert(outer, parent.id(), parent.id(), true)?;
+    }
+    let inactive = Filter::new().inactive_revision();
+    for parents in [vec![&a, &b], vec![&b, &a], vec![&a, &c], vec![&a, &b, &c]] {
+        let source = repo.find_commit(make("resolution", &parents)?)?;
+        let result = per_rev_filter(&tx, &source, outer, inactive, vec![])?.unwrap();
+        let merge = repo.find_commit(result)?;
+        assert_eq!(merge.tree_id(), parents[0].tree_id());
+        assert_eq!(
+            merge.parent_ids().collect::<Vec<_>>(),
+            parents.iter().map(|p| p.id()).collect::<Vec<_>>()
+        );
+        let child = repo.find_commit(make("child", &[&source])?)?;
+        assert_eq!(
+            per_rev_filter(&tx, &child, outer, inactive, vec![])?,
+            Some(result)
+        );
+    }
+    let strict = repo.find_commit(make("strict", &[&a, &b])?)?;
+    assert!(per_rev_filter(&tx, &strict, outer, Filter::new().squash(None), vec![]).is_err());
+    Ok(())
 }
