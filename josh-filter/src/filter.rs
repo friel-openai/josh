@@ -247,7 +247,8 @@ impl Filter {
     }
 
     /// Per-revision hook policy: drop linear revisions, but retain merges
-    /// with the first filtered parent's tree. Only metadata rewrites survive.
+    /// with the first filtered parent's tree. Source metadata is discarded.
+    /// Optional inactive-message metadata accepts only {@} (the source ID) substitution.
     pub fn inactive_revision(self) -> Filter {
         self.with_meta("inactive-revision", "inherit-first-parent")
     }

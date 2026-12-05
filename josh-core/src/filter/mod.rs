@@ -2189,19 +2189,28 @@ fn per_rev_filter(
                 distinct.push(id);
             }
         }
-        // Bypass trivial-merge pruning, even when parents collapse to one OID.
-        let rewritten = apply(
-            transaction,
-            commit_filter.peel(),
-            Rewrite::from_commit(commit)?,
-        )?
-        .with_tree(inherited);
-        let oid = history::rewrite_commit(
-            repo,
-            commit,
-            &distinct,
-            rewritten,
-            history::GpgsigMode::Remove,
+        // Construct a fresh object. Rewriting the original can copy arbitrary
+        // headers, identities, timestamps, or an untrusted source message.
+        let message = commit_filter
+            .get_meta("inactive-message")
+            .unwrap_or_else(|| "Inactive merge {@}\n".to_owned())
+            .replace("{@}", &commit.id().to_string());
+        let identity = git2::Signature::new(
+            "History filter",
+            "filter@example.invalid",
+            &git2::Time::new(0, 0),
+        )?;
+        let parents = distinct
+            .into_iter()
+            .map(|id| repo.find_commit(id))
+            .collect::<Result<Vec<_>, _>>()?;
+        let oid = repo.commit(
+            None,
+            &identity,
+            &identity,
+            &message,
+            &inherited,
+            &parents.iter().collect::<Vec<_>>(),
         )?;
         transaction.insert(filter, commit.id(), oid, true)?;
         return Ok(Some(oid));
@@ -3227,6 +3236,12 @@ fn inactive_revisions_preserve_merge_topology_without_importing_changes() -> any
         let result = per_rev_filter(&tx, &source, outer, inactive, vec![])?.unwrap();
         let merge = repo.find_commit(result)?;
         assert_eq!(merge.tree_id(), parents[0].tree_id());
+        assert_eq!(
+            merge.message(),
+            Some(format!("Inactive merge {}\n", source.id()).as_str())
+        );
+        assert_eq!(merge.author().email(), Some("filter@example.invalid"));
+        assert_eq!(merge.committer().when().seconds(), 0);
         assert_eq!(
             merge.parent_ids().collect::<Vec<_>>(),
             parents.iter().map(|p| p.id()).collect::<Vec<_>>()
